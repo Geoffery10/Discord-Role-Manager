@@ -232,7 +232,9 @@ class ToggleButton(ui.Button):
 
     async def callback(self, interaction: discord.Interaction):
         try:
-            await handle_toggle(interaction, self.panel_role)
+            # Redraw the page the member is looking at, not page one.
+            page = getattr(self.view, "page", 0)
+            await handle_toggle(interaction, self.panel_role, page=page)
         except Exception as e:
             await log(type="error", message=f"Panel: toggle failed: {e!r}")
             await _safe_reply(interaction, "Something went wrong with that role change.")
@@ -400,7 +402,7 @@ def _is_guild_member(obj):
     return getattr(obj, "roles", None) is not None
 
 
-async def handle_toggle(interaction: discord.Interaction, panel_role):
+async def handle_toggle(interaction: discord.Interaction, panel_role, page=0):
     guild = interaction.guild
     member = interaction.user
     role = guild.get_role(panel_role.role.id) if guild else None
@@ -451,7 +453,7 @@ async def handle_toggle(interaction: discord.Interaction, panel_role):
         fresh = member
     notice = (f"-# \u2705 Removed **{role.name}**" if had_it
               else f"-# \u2705 Added **{role.name}**")
-    await show_personal_panel_for(interaction, notice=notice, member=fresh)
+    await show_personal_panel_for(interaction, notice=notice, member=fresh, page=page)
 
 
 async def _safe_reply(interaction, text):
