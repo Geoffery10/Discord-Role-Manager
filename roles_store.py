@@ -29,6 +29,11 @@ PRONOUN_KEYS = frozenset({
 # has to be recovered by hand. Only what roles.json actually uses today.
 UNICODE_ALIASES = {
     "video_game": "\U0001F3AE",
+    # Roles whose icon is not available as an emoji fall back to a unicode
+    # stand-in, stored as the shortname the dashboard would write.
+    "ninja": "\U0001F977",
+    "water_wave": "\U0001F30A",
+    "regional_indicator_o": "\U0001F1F4",
 }
 
 DEFAULT_GUILD_ID = "254779349352448001"
