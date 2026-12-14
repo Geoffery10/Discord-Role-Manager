@@ -98,21 +98,51 @@ def _digest_from_disk(path=None):
 # ---------------------------------------------------------------------------
 # Resolving roles.json entries into real guild roles
 # ---------------------------------------------------------------------------
-def resolve_roles(guild, mapping):
-    """Turn ``{emoji_key: role_id}`` into PanelRole rows, skipping dead ids."""
-    resolved, missing = [], []
+def _emoji_lookup(client, guild):
+    """id -> emoji, or None when this app cannot use it.
+
+    Checks the guild's own emoji first (that is where roles.json keys come
+    from), then the client cache for cross-guild ones.
+    """
+    def lookup(emoji_id):
+        found = None
+        getter = getattr(guild, "get_emoji", None)
+        if callable(getter):
+            found = getter(emoji_id)
+        if found is None and client is not None:
+            client_getter = getattr(client, "get_emoji", None)
+            if callable(client_getter):
+                found = client_getter(emoji_id)
+        return found
+    return lookup
+
+
+def resolve_roles(guild, mapping, emoji_lookup=None):
+    """Turn ``{emoji_key: role_id}`` into PanelRole rows, skipping dead ids.
+
+    ``emoji_lookup`` is an optional ``id -> emoji or None`` callable. Discord
+    rejects a whole message with 50035 "Invalid emoji" when one component emoji
+    no longer exists, so stale emoji are dropped here and the button keeps its
+    label. Losing an icon beats losing the panel.
+    """
+    resolved, problems = [], []
     for key, role_id in mapping.items():
         if len(resolved) >= MAX_BUTTONS:
-            missing.append(f"{key} (over the {MAX_BUTTONS} button limit)")
+            problems.append(f"{key} (over the {MAX_BUTTONS} button limit)")
             continue
         role = guild.get_role(int(role_id))
         if role is None:
-            missing.append(f"{key} -> {role_id} (role not in guild)")
+            problems.append(f"{key} -> {role_id} (role not in guild)")
             continue
-        resolved.append(PanelRole(role=role,
-                                  emoji=parse_emoji_key(key),
-                                  label=short_label(role.name)))
-    return resolved, missing
+
+        emoji = parse_emoji_key(key)
+        if isinstance(emoji, discord.PartialEmoji) and emoji_lookup is not None:
+            if emoji_lookup(emoji.id) is None:
+                problems.append(f"{key} (emoji gone, button kept without icon)")
+                emoji = None
+
+        resolved.append(PanelRole(role=role, emoji=emoji, label=short_label(role.name)))
+    return resolved, problems
 
 
 # ---------------------------------------------------------------------------
@@ -138,7 +168,12 @@ class ShowMineButton(ui.Button):
                          custom_id=SHOW_MINE_ID)
 
     async def callback(self, interaction: discord.Interaction):
-        await show_personal_panel_for(interaction)
+        try:
+            await show_personal_panel_for(interaction)
+        except Exception as e:
+            # Never let an exception turn into a timeout on the member's screen.
+            await log(type="error", message=f"Panel: open failed: {e!r}")
+            await _safe_reply(interaction, "Couldn't open the role panel. Try /roles.")
 
 
 class ToggleButton(ui.Button):
@@ -154,7 +189,11 @@ class ToggleButton(ui.Button):
         self.panel_role = panel_role
 
     async def callback(self, interaction: discord.Interaction):
-        await handle_toggle(interaction, self.panel_role)
+        try:
+            await handle_toggle(interaction, self.panel_role)
+        except Exception as e:
+            await log(type="error", message=f"Panel: toggle failed: {e!r}")
+            await _safe_reply(interaction, "Something went wrong with that role change.")
 
 
 class RolePanelRouter(ui.View):
@@ -340,6 +379,17 @@ async def handle_toggle(interaction: discord.Interaction, panel_role):
     await show_personal_panel_for(interaction, notice=notice, member=fresh)
 
 
+async def _safe_reply(interaction, text):
+    """Answer an interaction no matter what. Silence means a visible timeout."""
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(text, ephemeral=True)
+        else:
+            await interaction.response.send_message(text, ephemeral=True)
+    except discord.HTTPException:
+        pass
+
+
 async def show_personal_panel_for(interaction, notice=None, member=None):
     """Open (or redraw) the clicker's own panel with their roles highlighted.
 
@@ -348,42 +398,57 @@ async def show_personal_panel_for(interaction, notice=None, member=None):
     """
     guild = interaction.guild
     if guild is None:
-        return
+        return await _safe_reply(interaction, "Run this inside the server.")
     member = member or interaction.user
     if not _is_guild_member(member):
-        return
+        return await _safe_reply(interaction, "Run this inside the server.")
+
     all_roles = getattr(interaction.client, "_rolm_panel_roles", None)
     if not all_roles:
         # Cache empty (click landed before the first refresh, or the panel was
         # rebuilt by a different path): fall back to disk.
         try:
             mapping = game_roles(load_roles(ROLES_PATH), guild.id)
-            all_roles, _missing = resolve_roles(guild, mapping)
+            all_roles, _problems = resolve_roles(guild, mapping, _emoji_lookup(interaction.client, guild))
         except (OSError, ValueError) as e:
             all_roles = []
             await log(type="warning",
                       message=f"Panel: cannot read {ROLES_PATH} for the personal view: {e}")
 
     if not all_roles:
-        # Nothing to draw. The role change already happened, so still answer the
-        # interaction: an unanswered one shows "interaction failed" to the user.
+        # Nothing to draw. Still answer: an unanswered interaction shows the
+        # member "The application didn't respond in time".
         text = notice.replace("-# ", "") if notice else "Your roles were updated."
-        if interaction.response.is_done():
-            await interaction.followup.send(text, ephemeral=True)
-        else:
-            await interaction.response.send_message(text, ephemeral=True)
-        return
+        return await _safe_reply(interaction, text)
 
     owned = {r.id for r in getattr(member, "roles", [])}
-    view = build_personal_view(all_roles, owned, notice=notice)
 
-    try:
+    async def dispatch(view):
         if interaction.message is not None and interaction.message.flags.ephemeral:
             await interaction.response.edit_message(view=view)
         else:
             await interaction.response.send_message(view=view, ephemeral=True)
-    except discord.HTTPException as e:
-        await log(type="error", message=f"Panel: could not open personal view: {e}")
+
+    error = None
+    try:
+        await dispatch(build_personal_view(all_roles, owned, notice=notice))
+        return
+    except discord.HTTPException as exc:
+        error = exc
+        await log(type="error", message=f"Panel: could not open personal view: {exc}")
+
+    # A single unusable emoji must not cost the member their panel. Retry once
+    # with the icons dropped, then give up with words instead of silence.
+    if error is not None and "emoji" in str(error).lower():
+        bare = [PanelRole(p.role, None, p.label) for p in all_roles]
+        try:
+            await dispatch(build_personal_view(bare, owned, notice=notice))
+            return
+        except discord.HTTPException as e2:
+            await log(type="error", message=f"Panel: retry without emoji failed: {e2}")
+
+    text = notice.replace("-# ", "") if notice else "Couldn't draw the panel. Try /roles."
+    await _safe_reply(interaction, text)
 
 
 # ---------------------------------------------------------------------------
@@ -405,7 +470,7 @@ async def refresh_panel(client, guild=None, channel=None, path=None, force=False
             return None
 
     mapping = game_roles(load_roles(path or ROLES_PATH), guild.id)
-    roles, missing = resolve_roles(guild, mapping)
+    roles, missing = resolve_roles(guild, mapping, _emoji_lookup(client, guild))
     if missing:
         await log(type="warning",
                   message=f"Panel skipped {len(missing)} entr(ies): " + "; ".join(missing))
@@ -578,7 +643,8 @@ async def send_personal_panel(interaction: discord.Interaction, path=None):
         return
     # Read roles.json fresh: the dashboard may have added a role seconds ago.
     mapping = game_roles(load_roles(path or ROLES_PATH), guild.id)
-    roles, _missing = resolve_roles(guild, mapping)
+    roles, _missing = resolve_roles(guild, mapping,
+                                    _emoji_lookup(interaction.client, guild))
     if not roles:
         await interaction.response.send_message(
             "No gaming roles are configured yet.", ephemeral=True)
