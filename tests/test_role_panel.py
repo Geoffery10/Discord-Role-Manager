@@ -465,18 +465,18 @@ def test_shared_card_is_a_heading_and_one_button():
     assert len(_types(payload)) <= role_panel.MAX_COMPONENTS
 
 
-def test_every_component_answers_through_its_own_callback():
-    """Clicks are handled by the buttons themselves.
+def test_clicks_are_not_also_routed_through_on_interaction():
+    """discord.py fires on_interaction even when a view handled the click.
 
-    discord.py fires on_interaction for component interactions even after a
-    view handled them, so routing there as well answered every click twice and
-    Discord rejected the second with 40060. There is no on_interaction route.
+    Routing there as well answered every click twice and Discord rejected the
+    second with 40060, so the bot must not have an on_interaction handler that
+    touches the panel.
     """
-    import main as bot_main
-    handlers = getattr(bot_main.client if hasattr(bot_main, "client") else None,
-                       "on_interaction", None)
-    assert handlers is None or not hasattr(role_panel, "handle_component")
+    import pathlib as _pathlib
+
     assert not hasattr(role_panel, "handle_component")
+    main_src = _pathlib.Path(__file__).resolve().parent.parent.joinpath("main.py").read_text()
+    assert "on_interaction" not in main_src, "on_interaction double-answers panel clicks"
 
 
 def test_page_buttons_carry_their_target_page():
@@ -863,3 +863,42 @@ def test_page_size_matches_the_component_budget():
     assert role_panel.PAGE_SIZE == 24
     assert role_panel.MAX_PER_ROW == 4
     assert role_panel.page_count(37) == 2
+
+
+@pytest.mark.asyncio
+async def test_toggle_from_page_two_redraws_page_two():
+    """Tapping a role must not throw you back to the first page."""
+    role = FakeRole("Terraria", 111)
+    guild = FakeGuild(roles=[role])
+    member = FakeMember(roles=[])
+    # The whole list has to be on the client cache: 31 roles is what makes page
+    # 2 exist at all, and the redraw reads the cache, not the clicked view.
+    all_roles = ([role_panel.PanelRole(FakeRole(f"G{i}", i), None, f"G{i}")
+                  for i in range(30)]
+                 + [role_panel.PanelRole(role, None, "Terraria")])
+    all_roles = list(all_roles)
+    interaction = make_interaction(guild, member, ephemeral_message=True, roles=all_roles)
+
+    # Tap the real button, taken from a view that is showing page 2.
+    view = role_panel.build_personal_view(all_roles, set(), page=1)
+    button = next(b for b in view.walk_children()
+                  if isinstance(b, role_panel.ToggleButton) and b.panel_role.role.id == 111)
+
+    await button.callback(interaction)
+
+    edited = interaction.response.edited[0][1]["view"]
+    assert edited.page == 1, "toggle must redraw the page it was clicked on"
+
+
+@pytest.mark.asyncio
+async def test_toggle_from_page_one_still_redraws_page_one():
+    role = FakeRole("Terraria", 111)
+    guild = FakeGuild(roles=[role])
+    interaction = make_interaction(
+        guild, FakeMember(roles=[]), ephemeral_message=True,
+        roles=[role_panel.PanelRole(role, None, "Terraria")])
+
+    await role_panel.handle_toggle(interaction, role_panel.PanelRole(role, None, "Terraria"),
+                                  page=0)
+
+    assert interaction.response.edited[0][1]["view"].page == 0
