@@ -17,7 +17,11 @@ from iDiscord import *
 from utils.logger import log
 import role_panel
 
-intents = discord.Intents(messages=True, guilds=True, members=True, reactions=True, presences=True)
+# emojis is not a privileged intent and Discord ignores it, but discord.py only
+# populates guild.emojis when it is set. The role panel validates component
+# emoji against that cache, so without this every icon looks missing.
+intents = discord.Intents(messages=True, guilds=True, members=True, reactions=True,
+                          presences=True, emojis=True)
 intents.reactions = True
 YOUR_MESSAGE_ID = [1052391751178014781, 1052391831855448105]
 reaction_roles = {}
