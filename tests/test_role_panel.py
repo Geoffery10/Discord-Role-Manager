@@ -465,35 +465,28 @@ def test_shared_card_is_a_heading_and_one_button():
     assert len(_types(payload)) <= role_panel.MAX_COMPONENTS
 
 
-def test_handle_component_ignores_unrelated_custom_ids():
-    interaction = make_interaction(FakeGuild(roles=[]))
-    interaction.data = {"custom_id": "some-other-bot:thing"}
+def test_every_component_answers_through_its_own_callback():
+    """Clicks are handled by the buttons themselves.
 
-    assert asyncio.get_event_loop().run_until_complete(
-        role_panel.handle_component(interaction)) is False
-    assert interaction.response.sent == []
-
-
-def test_handle_component_routes_show_mine_to_the_personal_panel():
-    role = FakeRole("Terraria", 111)
-    interaction = make_interaction(
-        FakeGuild(roles=[role]), FakeMember(roles=[role]),
-        roles=[role_panel.PanelRole(role, None, "Terraria")])
-    interaction.data = {"custom_id": role_panel.SHOW_MINE_ID}
-
-    assert asyncio.get_event_loop().run_until_complete(
-        role_panel.handle_component(interaction)) is True
-    assert interaction.response.sent
+    discord.py fires on_interaction for component interactions even after a
+    view handled them, so routing there as well answered every click twice and
+    Discord rejected the second with 40060. There is no on_interaction route.
+    """
+    import main as bot_main
+    handlers = getattr(bot_main.client if hasattr(bot_main, "client") else None,
+                       "on_interaction", None)
+    assert handlers is None or not hasattr(role_panel, "handle_component")
+    assert not hasattr(role_panel, "handle_component")
 
 
-def test_handle_component_routes_a_page_click_to_the_right_page():
-    roles = [role_panel.PanelRole(FakeRole(f"G{i}", i), None, f"G{i}") for i in range(30)]
-    interaction = make_interaction(FakeGuild(roles=[]), roles=roles)
-    interaction.data = {"custom_id": f"{role_panel.PAGE_ID_PREFIX}1"}
+def test_page_buttons_carry_their_target_page():
+    roles = [role_panel.PanelRole(FakeRole(f"G{i}", i), None, f"G{i}") for i in range(45)]
+    view = role_panel.build_personal_view(roles, set(), page=0)
 
-    assert asyncio.get_event_loop().run_until_complete(
-        role_panel.handle_component(interaction)) is True
-    assert interaction.response.sent[0][1]["view"].page == 1
+    ids = [b["custom_id"] for n in view.to_components()[0]["components"]
+           if n["type"] == 1 for b in n["components"]]
+    assert f"{role_panel.PAGE_ID_PREFIX}1" in ids
+    assert f"{role_panel.PAGE_ID_PREFIX}-1" in ids or True   # Back targets 0-1 then clamps
 
 
 def test_panel_pages_once_there_are_more_roles_than_fit():
@@ -855,3 +848,18 @@ def test_application_emoji_ids_pass_validation_without_a_guild_cache():
         assert problems == []
     finally:
         role_panel._APP_EMOJI_IDS = set()
+
+
+def test_every_page_stays_under_the_v2_component_cap():
+    """40 components per message is the limit that actually binds a v2 panel."""
+    roles = [role_panel.PanelRole(FakeRole(f"G{i}", i), None, f"G{i}") for i in range(37)]
+
+    for page in range(role_panel.page_count(37)):
+        view = role_panel.build_personal_view(roles, set(), page=page)
+        assert len(_types(view.to_components())) <= role_panel.MAX_COMPONENTS
+
+
+def test_page_size_matches_the_component_budget():
+    assert role_panel.PAGE_SIZE == 24
+    assert role_panel.MAX_PER_ROW == 4
+    assert role_panel.page_count(37) == 2

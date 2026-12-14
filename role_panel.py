@@ -50,9 +50,11 @@ ROLES_PATH = os.getenv("ROLES_PATH", "roles.json")
 CUSTOM_ID_PREFIX = "rolm:game:"
 ACCENT = discord.Colour.from_rgb(28, 169, 197)
 
-# A v2 message holds 40 components total, chrome included. One page of the
-# panel spends 6 on chrome, 3 on the page arrows and ceil(n/4) on rows, so 24
-# buttons is the most that fits comfortably (39 of 40). Past that, paging.
+# The only limit that binds a v2 panel is 40 components per message: the 25
+# child / 5 action row cap applies to flat discord.ui.Views, and a LayoutView
+# wraps a single Container, so it does not apply here (verified against Discord
+# with 26 buttons in 7 rows). One page spends 6 on chrome, 3 on the arrows and
+# ceil(n/4) on rows, so 24 buttons is the most that fits (39 of 40).
 MAX_PER_ROW = 4
 PAGE_SIZE = 24
 MAX_COMPONENTS = 40
@@ -189,11 +191,14 @@ def resolve_roles(guild, mapping, emoji_lookup=None):
 #
 #   * What gets RENDERED. The channel card is a tiny LayoutView; the per-user
 #     panel is a grid LayoutView sent ephemerally.
-#   * What gets REGISTERED. discord.py resolves a component click by looking up
-#     (component_type, custom_id) in the view store, and only views added with
-#     client.add_view() are in there. Ephemeral messages are never registered,
-#     so the grid a member clicks lives in a *dispatch table* view that is never
-#     sent to Discord. That is handle_component below, driven by on_interaction.
+#   * What gets REGISTERED. discord.py stores any view sent with a message and
+#     resolves a click on it by (component_type, custom_id). Only the card needs
+#     client.add_view() as well, because it outlives restarts; an ephemeral
+#     panel is stored for its message and its buttons answer their own clicks.
+#
+# Do not also route clicks through on_interaction: discord.py fires that event
+# for every component interaction whether or not a view handled it, so anything
+# answered there gets answered twice and Discord rejects the second with 40060.
 # ---------------------------------------------------------------------------
 class ShowMineButton(ui.Button):
     """Opens the clicker's own panel with their roles highlighted."""
@@ -250,89 +255,50 @@ class PageButton(ui.Button):
             await _safe_reply(interaction, "Couldn't turn the page. Try /roles.")
 
 
-async def handle_component(interaction):
-    """Route a panel component click by custom_id. True when handled.
-
-    discord.py dispatches registered views first and fires on_interaction for
-    whatever is left, so this is the single routing point for the panel. A view
-    cannot hold the dispatch table: discord.ui.View caps at 25 children, and the
-    panel can carry more roles than that now that it pages.
-    """
-    cid = (interaction.data or {}).get("custom_id") or ""
-    if not cid.startswith("rolm:"):
-        return False
-
-    try:
-        if cid == SHOW_MINE_ID:
-            await show_personal_panel_for(interaction)
-            return True
-
-        if cid.startswith(PAGE_ID_PREFIX):
-            try:
-                page = int(cid[len(PAGE_ID_PREFIX):])
-            except ValueError:
-                page = 0
-            await show_personal_panel_for(interaction, page=page)
-            return True
-
-        if cid.startswith(CUSTOM_ID_PREFIX):
-            role_id = int(cid[len(CUSTOM_ID_PREFIX):])
-            panel_role = _find_panel_role(interaction.client, interaction.guild, role_id)
-            if panel_role is None:
-                await _safe_reply(interaction, "That role is no longer on the panel.")
-                return True
-            await handle_toggle(interaction, panel_role)
-            return True
-    except Exception as e:
-        await log(type="error", message=f"Panel: routing {cid} failed: {e!r}")
-        await _safe_reply(interaction, "Something went wrong with that click.")
-        return True
-    return False
-
-
-def _find_panel_role(client, guild, role_id):
-    """Locate the PanelRole for a clicked custom_id."""
-    for panel_role in getattr(client, "_rolm_panel_roles", []) or []:
-        if panel_role.role.id == role_id:
-            return panel_role
-    # Cache is cold (startup order, or a restart mid-panel): read roles.json.
-    if guild is None:
-        return None
-    try:
-        mapping = game_roles(load_roles(ROLES_PATH), guild.id)
-        roles, _problems = resolve_roles(guild, mapping, _emoji_lookup(client, guild))
-    except (OSError, ValueError):
-        return None
-    for panel_role in roles:
-        if panel_role.role.id == role_id:
-            return panel_role
-    return None
-
-
-def build_shared_card(role_count=0):
-    """The permanent channel message: a heading and one button."""
-    view = ui.LayoutView(timeout=None)
-    container = ui.Container(accent_colour=ACCENT)
-    container.add_item(ui.TextDisplay("# Add or Remove Game Roles"))
-    container.add_item(ui.TextDisplay(
-        "Pick the games you play and drop the ones you don't.\n"
-        "-# Opens a private panel, only you can see it."
-    ))
-    container.add_item(ui.Separator())
-
-    row = ui.ActionRow()
-    row.add_item(ShowMineButton())
-    container.add_item(row)
-
-    if role_count:
-        container.add_item(ui.TextDisplay(f"-# {role_count} roles available"))
-    view.add_item(container)
-    return view
-
-
 def page_count(total):
     """How many pages of PAGE_SIZE the given number of roles needs."""
     return max(1, math.ceil(total / PAGE_SIZE))
+
+
+class RolePanelCardView(ui.LayoutView):
+    """The permanent channel card: a heading and one button.
+
+    Registered with the client so a click still resolves after a restart. The
+    same instance is reused for every edit, which discord.py requires of a
+    persistent view.
+    """
+
+    def __init__(self, role_count=0):
+        super().__init__(timeout=None)
+        self.role_count = role_count
+        self._build()
+
+    def rebuild(self, role_count=None):
+        if role_count is not None:
+            self.role_count = role_count
+        self._build()
+
+    def _build(self):
+        self.clear_items()
+        container = ui.Container(accent_colour=ACCENT)
+        container.add_item(ui.TextDisplay("# Add or Remove Game Roles"))
+        container.add_item(ui.TextDisplay(
+            "Pick the games you play and drop the ones you don't.\n"
+            "-# Opens a private panel, only you can see it."
+        ))
+        container.add_item(ui.Separator())
+
+        row = ui.ActionRow()
+        row.add_item(ShowMineButton())
+        container.add_item(row)
+
+        if self.role_count:
+            container.add_item(ui.TextDisplay(f"-# {self.role_count} roles available"))
+        self.add_item(container)
+
+
+def build_shared_card(role_count=0):
+    return RolePanelCardView(role_count)
 
 
 class RolePanelView(ui.LayoutView):
@@ -533,7 +499,12 @@ async def show_personal_panel_for(interaction, notice=None, member=None, page=0)
     owned = {r.id for r in getattr(member, "roles", [])}
 
     async def dispatch(view):
-        if interaction.message is not None and interaction.message.flags.ephemeral:
+        # One interaction, one response. An ephemeral panel is edited in place;
+        # anything else gets a fresh ephemeral message. If the response was
+        # already used, redraw the original instead of answering twice.
+        if interaction.response.is_done():
+            await interaction.edit_original_response(view=view)
+        elif interaction.message is not None and interaction.message.flags.ephemeral:
             await interaction.response.edit_message(view=view)
         else:
             await interaction.response.send_message(view=view, ephemeral=True)
@@ -587,12 +558,16 @@ async def refresh_panel(client, guild=None, channel=None, path=None, force=False
         await log(type="error", message="Panel: no usable roles configured, not posting")
         return None
 
-    # The router holds every custom_id and is registered once; the card is what
-    # actually renders in the channel.
-    # Clicks are routed by on_interaction (handle_component), so there is no
-    # view to register; this cache just saves a roles.json read per click.
-    setattr(client, "_rolm_panel_roles", roles)
-    card = build_shared_card(len(roles))
+    # The card view is registered once and reused: a persistent view has to keep
+    # the same instance, and its custom_id is what survives a restart.
+    setattr(client, "_rolm_panel_roles", roles)     # saves a roles.json read per click
+    card = getattr(client, "_rolm_card_view", None)
+    if card is None:
+        card = RolePanelCardView(len(roles))
+        setattr(client, "_rolm_card_view", card)
+        client.add_view(card)
+    else:
+        card.rebuild(len(roles))
 
     state = load_panel_state()
     entry = state.get(str(guild.id), {})
