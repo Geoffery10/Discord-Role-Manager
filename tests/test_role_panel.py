@@ -64,7 +64,8 @@ class FakeMember:
 
 
 class FakeGuild:
-    def __init__(self, roles=(), member=None, manage_roles=True, bot_top=1000):
+    def __init__(self, roles=(), member=None, manage_roles=True, bot_top=1000,
+                 emojis=None):
         self.id = int(DEFAULT_GUILD_ID)
         self.name = "Test Guild"
         self._roles = {r.id: r for r in roles}
@@ -74,6 +75,14 @@ class FakeGuild:
             top_role=FakeRole("Rolm", position=bot_top),
         )
         self.channel = None
+        self._emojis = dict(emojis or {})
+
+    @property
+    def emojis(self):
+        return list(self._emojis.values())
+
+    def get_emoji(self, emoji_id):
+        return self._emojis.get(int(emoji_id))
 
     def get_role(self, role_id):
         return self._roles.get(int(role_id))
@@ -632,6 +641,28 @@ async def test_toggle_button_answers_even_if_the_handler_explodes(monkeypatch):
     await role_panel.ToggleButton(role_panel.PanelRole(role, None, "Terraria")).callback(interaction)
 
     assert interaction.response.sent
+
+
+def test_emoji_validation_is_skipped_when_the_cache_is_empty():
+    """discord.py leaves guild.emojis empty without the emojis intent. If that
+    ever happens again, keep every icon rather than stripping all of them."""
+    guild = FakeGuild(roles=[FakeRole("Terraria", 111)])
+    assert guild.emojis == []
+
+    assert role_panel._emoji_lookup(None, guild) is None
+
+    resolved, problems = role_panel.resolve_roles(
+        guild, {":terraria:123": 111}, role_panel._emoji_lookup(None, guild))
+    assert resolved[0].emoji is not None
+    assert problems == []
+
+
+def test_emoji_validation_runs_once_the_cache_is_populated():
+    guild = FakeGuild(roles=[FakeRole("Terraria", 111)], emojis={123: object()})
+    lookup = role_panel._emoji_lookup(None, guild)
+    assert lookup is not None
+    assert lookup(123) is not None
+    assert lookup(999) is None
 
 
 def _not_found():

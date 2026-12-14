@@ -101,9 +101,16 @@ def _digest_from_disk(path=None):
 def _emoji_lookup(client, guild):
     """id -> emoji, or None when this app cannot use it.
 
-    Checks the guild's own emoji first (that is where roles.json keys come
-    from), then the client cache for cross-guild ones.
+    Returns None, meaning "cannot verify, keep every icon", when no emoji cache
+    exists at all. discord.py only populates guild.emojis when the client asks
+    for the emojis intent, and validating against an empty cache would strip
+    every icon from the panel.
     """
+    guild_emojis = getattr(guild, "emojis", None)
+    client_emojis = getattr(client, "emojis", None) if client is not None else None
+    if not guild_emojis and not client_emojis:
+        return None
+
     def lookup(emoji_id):
         found = None
         getter = getattr(guild, "get_emoji", None)
