@@ -120,17 +120,34 @@ class FakeResponse:
         self.sent = []
         self.edited = []
         self._done = False
+        self.fail_once = None
+        self.fail_always = None
 
     def is_done(self):
         return self._done
 
     async def send_message(self, *args, **kwargs):
+        if self.fail_always is not None:
+            raise self.fail_always
+        if self.fail_once is not None:
+            exc, self.fail_once = self.fail_once, None
+            raise exc
         self.sent.append((args, kwargs))
         self._done = True
 
     async def edit_message(self, *args, **kwargs):
+        if self.fail_always is not None:
+            raise self.fail_always
+        if self.fail_once is not None:
+            exc, self.fail_once = self.fail_once, None
+            raise exc
         self.edited.append((args, kwargs))
         self._done = True
+
+
+def _http_error(text):
+    import discord
+    return discord.HTTPException(SimpleNamespace(status=400, reason="Bad Request"), text)
 
 
 def make_interaction(guild, member=None, ephemeral_message=False, roles=()):
@@ -527,6 +544,94 @@ async def test_show_mine_falls_back_to_roles_json_when_the_cache_is_empty(tmp_pa
 
     _args, kwargs = interaction.response.sent[0]
     assert [p.role.id for p in kwargs["view"].roles] == [111]
+
+
+def test_resolve_roles_drops_a_deleted_emoji_and_keeps_the_role():
+    """Discord 50035s the whole message over one bad emoji, so drop the icon."""
+    guild = FakeGuild(roles=[FakeRole("Terraria", 111)])
+    resolved, problems = role_panel.resolve_roles(
+        guild, {":terraria:1052388938058309693": 111}, emoji_lookup=lambda eid: None)
+
+    assert [r.role.id for r in resolved] == [111]
+    assert resolved[0].emoji is None
+    assert "emoji gone" in problems[0]
+
+
+def test_resolve_roles_keeps_an_emoji_that_still_exists():
+    guild = FakeGuild(roles=[FakeRole("Terraria", 111)])
+    sentinel = object()
+    resolved, problems = role_panel.resolve_roles(
+        guild, {":terraria:123": 111}, emoji_lookup=lambda eid: sentinel)
+
+    assert isinstance(resolved[0].emoji, role_panel.discord.PartialEmoji)
+    assert problems == []
+
+
+@pytest.mark.asyncio
+async def test_panel_retries_without_icons_when_an_emoji_is_rejected():
+    """The live failure: one stale emoji 50035s the panel, member got a timeout."""
+    import discord
+
+    role = FakeRole("Terraria", 111)
+    panel_role = role_panel.PanelRole(role, discord.PartialEmoji(name="x", id=999), "Terraria")
+    guild = FakeGuild(roles=[role])
+    interaction = make_interaction(guild, FakeMember(roles=[role]), roles=[panel_role])
+    interaction.response.fail_once = _http_error(
+        "400 Bad Request (error code: 50035): Invalid Form Body "
+        "In data.components.0.components.8.components.1.emoji.id: Invalid emoji")
+
+    await role_panel.show_personal_panel_for(interaction)
+
+    assert len(interaction.response.sent) == 1, "expected the retry to land"
+    view = interaction.response.sent[0][1]["view"]
+    rows = [n for n in view.to_components()[0]["components"] if n["type"] == 1]
+    assert all("emoji" not in b for r in rows for b in r["components"])
+
+
+@pytest.mark.asyncio
+async def test_panel_answers_with_words_when_the_send_fails_hard():
+    """Any other API error must still produce a reply, never silence."""
+    role = FakeRole("Terraria", 111)
+    guild = FakeGuild(roles=[role])
+    interaction = make_interaction(
+        guild, FakeMember(roles=[role]),
+        roles=[role_panel.PanelRole(role, None, "Terraria")])
+    interaction.response.fail_once = _http_error("500 Internal Server Error")
+
+    await role_panel.show_personal_panel_for(interaction)
+
+    assert interaction.response.sent, "the interaction must be answered"
+    args, kwargs = interaction.response.sent[0]
+    assert "view" not in kwargs
+    assert isinstance(args[0], str) and args[0]
+
+
+@pytest.mark.asyncio
+async def test_open_button_answers_even_if_the_handler_explodes(monkeypatch):
+    async def boom(interaction, **kwargs):
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(role_panel, "show_personal_panel_for", boom)
+    interaction = make_interaction(FakeGuild(roles=[]))
+
+    await role_panel.ShowMineButton().callback(interaction)
+
+    assert interaction.response.sent
+    assert "Couldn't open" in interaction.response.sent[0][0][0]
+
+
+@pytest.mark.asyncio
+async def test_toggle_button_answers_even_if_the_handler_explodes(monkeypatch):
+    async def boom(interaction, panel_role):
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(role_panel, "handle_toggle", boom)
+    role = FakeRole("Terraria", 111)
+    interaction = make_interaction(FakeGuild(roles=[role]))
+
+    await role_panel.ToggleButton(role_panel.PanelRole(role, None, "Terraria")).callback(interaction)
+
+    assert interaction.response.sent
 
 
 def _not_found():
