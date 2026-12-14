@@ -261,15 +261,17 @@ def test_resolve_roles_skips_deleted_roles_and_reports_them():
     assert len(missing) == 1 and "999" in missing[0]
 
 
-def test_resolve_roles_caps_at_the_button_limit():
-    roles = [FakeRole(f"G{i}", i) for i in range(40)]
+def test_resolve_roles_caps_at_the_sanity_ceiling():
+    over = role_panel.MAX_BUTTONS + 5
+    roles = [FakeRole(f"G{i}", i) for i in range(over)]
     guild = FakeGuild(roles=roles)
-    mapping = {f":e:{i}": i for i in range(40)}
+    mapping = {f":e:{i}": i for i in range(over)}
 
     resolved, missing = role_panel.resolve_roles(guild, mapping)
 
     assert len(resolved) == role_panel.MAX_BUTTONS
-    assert len(missing) == 40 - role_panel.MAX_BUTTONS
+    assert "over the" in missing[0]
+    assert len(missing) == 5
 
 
 # ------------------------------------------------------------------
@@ -463,29 +465,60 @@ def test_shared_card_is_a_heading_and_one_button():
     assert len(_types(payload)) <= role_panel.MAX_COMPONENTS
 
 
-def test_router_holds_every_custom_id_the_panels_can_emit():
-    """Ephemeral views are never registered, so the router must carry their ids."""
-    roles = [role_panel.PanelRole(FakeRole(f"G{i}", i), None, f"G{i}") for i in range(5)]
-    router = role_panel.RolePanelRouter(roles=roles)
+def test_handle_component_ignores_unrelated_custom_ids():
+    interaction = make_interaction(FakeGuild(roles=[]))
+    interaction.data = {"custom_id": "some-other-bot:thing"}
 
-    ids = [getattr(item, "custom_id", None) for item in router.children]
-
-    assert role_panel.SHOW_MINE_ID in ids
-    for panel_role in roles:
-        assert f"{role_panel.CUSTOM_ID_PREFIX}{panel_role.role.id}" in ids
-    assert router.is_persistent() is True
+    assert asyncio.get_event_loop().run_until_complete(
+        role_panel.handle_component(interaction)) is False
+    assert interaction.response.sent == []
 
 
-def test_router_rebuild_follows_roles_json():
-    """A role added in the web UI must become clickable without a restart."""
-    router = role_panel.RolePanelRouter(roles=[
-        role_panel.PanelRole(FakeRole("A", 1), None, "A")])
-    router.rebuild(roles=[
-        role_panel.PanelRole(FakeRole("A", 1), None, "A"),
-        role_panel.PanelRole(FakeRole("B", 2), None, "B")])
+def test_handle_component_routes_show_mine_to_the_personal_panel():
+    role = FakeRole("Terraria", 111)
+    interaction = make_interaction(
+        FakeGuild(roles=[role]), FakeMember(roles=[role]),
+        roles=[role_panel.PanelRole(role, None, "Terraria")])
+    interaction.data = {"custom_id": role_panel.SHOW_MINE_ID}
 
-    ids = [getattr(item, "custom_id", None) for item in router.children]
-    assert f"{role_panel.CUSTOM_ID_PREFIX}2" in ids
+    assert asyncio.get_event_loop().run_until_complete(
+        role_panel.handle_component(interaction)) is True
+    assert interaction.response.sent
+
+
+def test_handle_component_routes_a_page_click_to_the_right_page():
+    roles = [role_panel.PanelRole(FakeRole(f"G{i}", i), None, f"G{i}") for i in range(30)]
+    interaction = make_interaction(FakeGuild(roles=[]), roles=roles)
+    interaction.data = {"custom_id": f"{role_panel.PAGE_ID_PREFIX}1"}
+
+    assert asyncio.get_event_loop().run_until_complete(
+        role_panel.handle_component(interaction)) is True
+    assert interaction.response.sent[0][1]["view"].page == 1
+
+
+def test_panel_pages_once_there_are_more_roles_than_fit():
+    """37 roles cannot share one 40-component message, so the panel pages."""
+    roles = [role_panel.PanelRole(FakeRole(f"G{i}", i), None, f"G{i}") for i in range(37)]
+
+    first = role_panel.build_personal_view(roles, set(), page=0)
+    second = role_panel.build_personal_view(roles, set(), page=1)
+
+    assert role_panel.page_count(37) == 2
+    assert _types(first.to_components()) and len(_types(first.to_components())) <= role_panel.MAX_COMPONENTS
+    assert len(_types(second.to_components())) <= role_panel.MAX_COMPONENTS
+    labels_first = [b["label"] for n in first.to_components()[0]["components"]
+                    if n["type"] == 1 for b in n["components"]]
+    labels_second = [b["label"] for n in second.to_components()[0]["components"]
+                     if n["type"] == 1 for b in n["components"]]
+    assert "G0" in labels_first and "G0" not in labels_second
+    assert "Back" in labels_first and "Next" in labels_first
+
+
+def test_page_footer_names_the_page():
+    roles = [role_panel.PanelRole(FakeRole(f"G{i}", i), None, f"G{i}") for i in range(30)]
+    view = role_panel.build_personal_view(roles, set(), page=1)
+    texts = [n["content"] for n in view.to_components()[0]["components"] if n["type"] == 10]
+    assert any("page 2 of 2" in t for t in texts)
 
 
 def test_personal_panel_has_no_launcher():
@@ -804,3 +837,21 @@ async def test_push_endpoint_reports_503_when_the_panel_is_unavailable(monkeypat
     resp = await role_panel._handle_panel_refresh(FakeRequest(app={"client": object()}))
 
     assert resp.status == 503
+
+
+def test_application_emoji_ids_pass_validation_without_a_guild_cache():
+    """Bot-owned emoji cost no guild slot and never appear in guild.emojis."""
+    role_panel._APP_EMOJI_IDS = {555}
+    try:
+        guild = FakeGuild(roles=[FakeRole("No Man's Sky", 111)], emojis={})
+        lookup = role_panel._emoji_lookup(None, guild)
+
+        assert lookup(555) is not None, "application emoji must be accepted"
+        assert lookup(999) is None, "an id nobody owns must still be dropped"
+
+        resolved, problems = role_panel.resolve_roles(
+            guild, {":rolm_nomanssky:555": 111}, lookup)
+        assert isinstance(resolved[0].emoji, role_panel.discord.PartialEmoji)
+        assert problems == []
+    finally:
+        role_panel._APP_EMOJI_IDS = set()

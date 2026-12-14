@@ -50,12 +50,16 @@ ROLES_PATH = os.getenv("ROLES_PATH", "roles.json")
 CUSTOM_ID_PREFIX = "rolm:game:"
 ACCENT = discord.Colour.from_rgb(28, 169, 197)
 
-# A v2 message holds 40 components total, chrome included. MAX_BUTTONS is the
-# soft cap; RolePanelView trims further if the launcher pushes it over.
+# A v2 message holds 40 components total, chrome included. One page of the
+# panel spends 6 on chrome, 3 on the page arrows and ceil(n/4) on rows, so 24
+# buttons is the most that fits comfortably (39 of 40). Past that, paging.
 MAX_PER_ROW = 4
-MAX_BUTTONS = 26
+PAGE_SIZE = 24
 MAX_COMPONENTS = 40
+# roles.json may hold more than one page; this is only a sanity ceiling.
+MAX_BUTTONS = 200
 SHOW_MINE_ID = "rolm:showmine"
+PAGE_ID_PREFIX = "rolm:page:"
 
 WATCH_INTERVAL = 3.0
 
@@ -98,6 +102,30 @@ def _digest_from_disk(path=None):
 # ---------------------------------------------------------------------------
 # Resolving roles.json entries into real guild roles
 # ---------------------------------------------------------------------------
+# Application emoji belong to the bot itself, not to a guild, so they cost no
+# guild emoji slot. discord.py 2.7 has no client.application_emojis, so the ids
+# are cached here purely so validation accepts them.
+_APP_EMOJI_IDS = set()
+
+
+async def load_application_emoji(client):
+    """Refresh the cache of the bot's own emoji ids."""
+    global _APP_EMOJI_IDS
+    app_id = getattr(client, "application_id", None)
+    http = getattr(client, "http", None)
+    if not app_id or http is None:
+        return _APP_EMOJI_IDS
+    try:
+        data = await http.request(
+            discord.http.Route("GET", "/applications/{app_id}/emojis", app_id=app_id))
+    except Exception as e:
+        await log(type="warning", message=f"Panel: cannot list application emoji: {e}")
+        return _APP_EMOJI_IDS
+    items = data.get("items", []) if isinstance(data, dict) else (data or [])
+    _APP_EMOJI_IDS = {int(e["id"]) for e in items if e.get("id")}
+    return _APP_EMOJI_IDS
+
+
 def _emoji_lookup(client, guild):
     """id -> emoji, or None when this app cannot use it.
 
@@ -108,10 +136,12 @@ def _emoji_lookup(client, guild):
     """
     guild_emojis = getattr(guild, "emojis", None)
     client_emojis = getattr(client, "emojis", None) if client is not None else None
-    if not guild_emojis and not client_emojis:
+    if not guild_emojis and not client_emojis and not _APP_EMOJI_IDS:
         return None
 
     def lookup(emoji_id):
+        if emoji_id in _APP_EMOJI_IDS:
+            return True                 # known-good; no object needed
         found = None
         getter = getattr(guild, "get_emoji", None)
         if callable(getter):
@@ -163,7 +193,7 @@ def resolve_roles(guild, mapping, emoji_lookup=None):
 #     (component_type, custom_id) in the view store, and only views added with
 #     client.add_view() are in there. Ephemeral messages are never registered,
 #     so the grid a member clicks lives in a *dispatch table* view that is never
-#     sent to Discord. That is RolePanelRouter below.
+#     sent to Discord. That is handle_component below, driven by on_interaction.
 # ---------------------------------------------------------------------------
 class ShowMineButton(ui.Button):
     """Opens the clicker's own panel with their roles highlighted."""
@@ -203,30 +233,80 @@ class ToggleButton(ui.Button):
             await _safe_reply(interaction, "Something went wrong with that role change.")
 
 
-class RolePanelRouter(ui.View):
-    """Dispatch table only. Never rendered; registered once with the client.
+class PageButton(ui.Button):
+    """Moves the ephemeral panel to another page."""
 
-    Holds every custom_id this feature can produce, so clicks on ephemeral
-    panels (which Discord never registers) still resolve here.
+    def __init__(self, page, label, disabled=False, emoji=None):
+        super().__init__(style=discord.ButtonStyle.secondary, label=label,
+                         emoji=emoji, custom_id=f"{PAGE_ID_PREFIX}{page}",
+                         disabled=disabled)
+        self.page = page
+
+    async def callback(self, interaction: discord.Interaction):
+        try:
+            await show_personal_panel_for(interaction, page=self.page)
+        except Exception as e:
+            await log(type="error", message=f"Panel: page failed: {e!r}")
+            await _safe_reply(interaction, "Couldn't turn the page. Try /roles.")
+
+
+async def handle_component(interaction):
+    """Route a panel component click by custom_id. True when handled.
+
+    discord.py dispatches registered views first and fires on_interaction for
+    whatever is left, so this is the single routing point for the panel. A view
+    cannot hold the dispatch table: discord.ui.View caps at 25 children, and the
+    panel can carry more roles than that now that it pages.
     """
+    cid = (interaction.data or {}).get("custom_id") or ""
+    if not cid.startswith("rolm:"):
+        return False
 
-    def __init__(self, roles=()):
-        super().__init__(timeout=None)
-        self.roles = list(roles)
-        self._build()
+    try:
+        if cid == SHOW_MINE_ID:
+            await show_personal_panel_for(interaction)
+            return True
 
-    def rebuild(self, roles=None):
-        if roles is not None:
-            self.roles = list(roles)
-        self._build()
+        if cid.startswith(PAGE_ID_PREFIX):
+            try:
+                page = int(cid[len(PAGE_ID_PREFIX):])
+            except ValueError:
+                page = 0
+            await show_personal_panel_for(interaction, page=page)
+            return True
 
-    def _build(self):
-        self.clear_items()
-        self.add_item(ShowMineButton())
-        # The router is not laid out, so the 5-per-action-row rule does not
-        # apply; it just needs one item per custom_id.
-        for panel_role in self.roles[:MAX_BUTTONS]:
-            self.add_item(ToggleButton(panel_role))
+        if cid.startswith(CUSTOM_ID_PREFIX):
+            role_id = int(cid[len(CUSTOM_ID_PREFIX):])
+            panel_role = _find_panel_role(interaction.client, interaction.guild, role_id)
+            if panel_role is None:
+                await _safe_reply(interaction, "That role is no longer on the panel.")
+                return True
+            await handle_toggle(interaction, panel_role)
+            return True
+    except Exception as e:
+        await log(type="error", message=f"Panel: routing {cid} failed: {e!r}")
+        await _safe_reply(interaction, "Something went wrong with that click.")
+        return True
+    return False
+
+
+def _find_panel_role(client, guild, role_id):
+    """Locate the PanelRole for a clicked custom_id."""
+    for panel_role in getattr(client, "_rolm_panel_roles", []) or []:
+        if panel_role.role.id == role_id:
+            return panel_role
+    # Cache is cold (startup order, or a restart mid-panel): read roles.json.
+    if guild is None:
+        return None
+    try:
+        mapping = game_roles(load_roles(ROLES_PATH), guild.id)
+        roles, _problems = resolve_roles(guild, mapping, _emoji_lookup(client, guild))
+    except (OSError, ValueError):
+        return None
+    for panel_role in roles:
+        if panel_role.role.id == role_id:
+            return panel_role
+    return None
 
 
 def build_shared_card(role_count=0):
@@ -250,36 +330,51 @@ def build_shared_card(role_count=0):
     return view
 
 
+def page_count(total):
+    """How many pages of PAGE_SIZE the given number of roles needs."""
+    return max(1, math.ceil(total / PAGE_SIZE))
+
+
 class RolePanelView(ui.LayoutView):
     """The per-user grid, sent ephemerally with the member's roles highlighted."""
 
-    def __init__(self, *, roles=(), owned_ids=frozenset(), notice=None, timeout=None):
+    def __init__(self, *, roles=(), owned_ids=frozenset(), notice=None,
+                 page=0, timeout=None):
         super().__init__(timeout=timeout)
         self.roles = list(roles)
         self.owned_ids = frozenset(owned_ids)
         self.notice = notice
+        self.page = page
         self._build()
 
-    def rebuild(self, roles=None, owned_ids=None):
+    def rebuild(self, roles=None, owned_ids=None, page=None):
         if roles is not None:
             self.roles = list(roles)
         if owned_ids is not None:
             self.owned_ids = frozenset(owned_ids)
+        if page is not None:
+            self.page = page
         self._build()
 
     def _build(self):
-        """Render with as many roles as the 40-component budget allows.
+        """Render one page with as many roles as the 40-component budget allows.
 
         discord.py raises while adding children once a component limit is hit,
         so the count has to be worked out up front, not measured afterwards.
         """
-        self._render(self._fit(self.roles))
+        pages = page_count(len(self.roles))
+        self.page = min(max(0, self.page), pages - 1)
+        start = self.page * PAGE_SIZE
+        window = self.roles[start:start + PAGE_SIZE]
+        self._render(self._fit(window), pages)
 
     def _fit(self, roles):
-        """Trim roles until chrome + buttons + action rows fits the budget."""
+        """Trim this page until chrome + arrows + buttons + rows fits."""
         chrome = 6                      # container, 2 text, 2 separators, footer
         if self.notice:
             chrome += 1
+        if page_count(len(self.roles)) > 1:
+            chrome += 3                 # nav row: row itself plus two buttons
         count = len(roles)
         while count and chrome + count + math.ceil(count / MAX_PER_ROW) > MAX_COMPONENTS:
             count -= 1
@@ -290,7 +385,7 @@ class RolePanelView(ui.LayoutView):
             return sum(1 + walk(n.get("components", [])) for n in nodes)
         return walk(self.to_components())
 
-    def _render(self, roles):
+    def _render(self, roles, pages=1):
         self.clear_items()
         container = ui.Container(accent_colour=ACCENT)
         container.add_item(ui.TextDisplay("## Your Game Roles"))
@@ -309,19 +404,26 @@ class RolePanelView(ui.LayoutView):
             row.add_item(ToggleButton(panel_role,
                                       owned=panel_role.role.id in self.owned_ids))
 
+        if pages > 1:
+            nav = ui.ActionRow()
+            nav.add_item(PageButton(self.page - 1, "Back", disabled=self.page == 0))
+            nav.add_item(PageButton(self.page + 1, "Next", disabled=self.page >= pages - 1))
+            container.add_item(nav)
+
         container.add_item(ui.Separator())
         if self.notice:
             container.add_item(ui.TextDisplay(self.notice))
-        held = len(self.owned_ids & {p.role.id for p in roles})
-        container.add_item(ui.TextDisplay(
-            f"-# {held} of {len(roles)} gaming roles"
-        ))
+        held = len(self.owned_ids & {p.role.id for p in self.roles})
+        footer = f"-# {held} of {len(self.roles)} gaming roles"
+        if pages > 1:
+            footer += f"  |  page {self.page + 1} of {pages}"
+        container.add_item(ui.TextDisplay(footer))
         self.add_item(container)
 
 
-def build_personal_view(roles, owned_ids, notice=None):
+def build_personal_view(roles, owned_ids, notice=None, page=0):
     return RolePanelView(roles=roles, owned_ids=owned_ids, notice=notice,
-                         timeout=None)
+                         page=page, timeout=None)
 
 
 # ---------------------------------------------------------------------------
@@ -397,7 +499,7 @@ async def _safe_reply(interaction, text):
         pass
 
 
-async def show_personal_panel_for(interaction, notice=None, member=None):
+async def show_personal_panel_for(interaction, notice=None, member=None, page=0):
     """Open (or redraw) the clicker's own panel with their roles highlighted.
 
     This is the only place per-viewer state can exist: a shared message looks
@@ -438,7 +540,7 @@ async def show_personal_panel_for(interaction, notice=None, member=None):
 
     error = None
     try:
-        await dispatch(build_personal_view(all_roles, owned, notice=notice))
+        await dispatch(build_personal_view(all_roles, owned, notice=notice, page=page))
         return
     except discord.HTTPException as exc:
         error = exc
@@ -449,7 +551,7 @@ async def show_personal_panel_for(interaction, notice=None, member=None):
     if error is not None and "emoji" in str(error).lower():
         bare = [PanelRole(p.role, None, p.label) for p in all_roles]
         try:
-            await dispatch(build_personal_view(bare, owned, notice=notice))
+            await dispatch(build_personal_view(bare, owned, notice=notice, page=page))
             return
         except discord.HTTPException as e2:
             await log(type="error", message=f"Panel: retry without emoji failed: {e2}")
@@ -487,13 +589,8 @@ async def refresh_panel(client, guild=None, channel=None, path=None, force=False
 
     # The router holds every custom_id and is registered once; the card is what
     # actually renders in the channel.
-    router = getattr(client, "_rolm_panel_view", None)
-    if router is None:
-        router = RolePanelRouter(roles=roles)
-        setattr(client, "_rolm_panel_view", router)
-        client.add_view(router)        # persistent: survives restarts
-    else:
-        router.rebuild(roles=roles)
+    # Clicks are routed by on_interaction (handle_component), so there is no
+    # view to register; this cache just saves a roles.json read per click.
     setattr(client, "_rolm_panel_roles", roles)
     card = build_shared_card(len(roles))
 
@@ -566,8 +663,9 @@ async def watch_roles(client, path=None, interval=None):
 
 
 async def ensure_panel(client, path=None):
-    """Startup hook: register the view, then post or update the message."""
+    """Startup hook: learn the app emoji, then post or update the message."""
     try:
+        await load_application_emoji(client)
         return await refresh_panel(client, path=path)
     except Exception as e:
         await log(type="error", message=f"Panel setup failed: {e}")
