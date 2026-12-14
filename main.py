@@ -100,20 +100,6 @@ class MyClient(discord.Client):
         global guilds
         await check_if_update_needed(client, guilds)
 
-    async def on_interaction(self, interaction):
-        """Route panel button clicks.
-
-        Panel messages are not backed by a registered View: discord.ui.View caps
-        at 25 children and the panel pages through more roles than that, so
-        routing happens here by custom_id instead.
-        """
-        if interaction.type is not discord.InteractionType.component:
-            return
-        try:
-            await role_panel.handle_component(interaction)
-        except Exception as e:
-            await log(type="error", message=f"Component routing failed: {e!r}")
-
     async def on_raw_reaction_add(self, payload):
         # Check if the message was one of the ones we want
         if payload.message_id in YOUR_MESSAGE_ID:
