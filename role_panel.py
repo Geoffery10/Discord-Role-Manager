@@ -1,0 +1,587 @@
+"""Self-serve gaming-role panel built on Discord Components v2.
+
+Design, and why it is shaped this way:
+
+* One persistent message in PANEL_CHANNEL_ID holds the role grid. A message is
+  shared, so per-user state cannot live on it; its buttons render neutral.
+* Every button custom_id is ``rolm:game:<role_id>`` regardless of where the
+  panel is rendered. The handler never trusts what the message looked like, it
+  re-reads the member's roles at click time. That one detail is what makes the
+  ephemeral per-user panels work: a click resolves to the single registered
+  view by custom_id, so no per-user view registration is needed (and two users
+  can never collide).
+* Clicking on the shared panel toggles the role and replies with the clicker's
+  own ephemeral panel showing real state (green = held). Clicking in that
+  ephemeral panel edits it in place.
+* roles.json is owned by the dashboard, which rewrites it from another process,
+  so the panel follows the file (content digest) instead of only reading it at
+  startup. That is what makes a role added in the web UI appear in Discord with
+  no restart.
+
+Pronouns are NOT part of this panel. They keep using the reaction message.
+"""
+
+import asyncio
+import datetime
+import math
+import hashlib
+import json
+import os
+from collections import namedtuple
+from typing import cast
+
+import discord
+from discord import ui
+
+from roles_store import (
+    game_roles,
+    load_roles,
+    parse_emoji_key,
+    short_label,
+    DEFAULT_GUILD_ID,
+)
+from utils.logger import log
+
+PANEL_GUILD_ID = int(os.getenv("PANEL_GUILD_ID", DEFAULT_GUILD_ID))
+PANEL_CHANNEL_ID = int(os.getenv("PANEL_CHANNEL_ID", "796511958189735966"))
+PANEL_STATE_PATH = os.getenv("PANEL_STATE_PATH", "panel.json")
+ROLES_PATH = os.getenv("ROLES_PATH", "roles.json")
+
+CUSTOM_ID_PREFIX = "rolm:game:"
+ACCENT = discord.Colour.from_rgb(28, 169, 197)
+
+# A v2 message holds 40 components total, chrome included. MAX_BUTTONS is the
+# soft cap; RolePanelView trims further if the launcher pushes it over.
+MAX_PER_ROW = 4
+MAX_BUTTONS = 26
+MAX_COMPONENTS = 40
+SHOW_MINE_ID = "rolm:showmine"
+
+WATCH_INTERVAL = 3.0
+
+PanelRole = namedtuple("PanelRole", "role emoji label")
+
+
+# ---------------------------------------------------------------------------
+# State file: which message is the panel
+# ---------------------------------------------------------------------------
+def load_panel_state(path=None):
+    path = path or PANEL_STATE_PATH
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_panel_state(state, path=None):
+    """Write atomically: a crash mid-write must not lose the panel pointer."""
+    path = path or PANEL_STATE_PATH
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=4)
+    os.replace(tmp, path)
+
+
+def roles_digest(mapping):
+    """Stable digest of a guild's role map, so callers can detect real changes."""
+    payload = json.dumps({str(k): int(v) for k, v in mapping.items()}, sort_keys=True)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _digest_from_disk(path=None):
+    path = path or ROLES_PATH
+    return roles_digest(game_roles(load_roles(path), PANEL_GUILD_ID))
+
+
+# ---------------------------------------------------------------------------
+# Resolving roles.json entries into real guild roles
+# ---------------------------------------------------------------------------
+def resolve_roles(guild, mapping):
+    """Turn ``{emoji_key: role_id}`` into PanelRole rows, skipping dead ids."""
+    resolved, missing = [], []
+    for key, role_id in mapping.items():
+        if len(resolved) >= MAX_BUTTONS:
+            missing.append(f"{key} (over the {MAX_BUTTONS} button limit)")
+            continue
+        role = guild.get_role(int(role_id))
+        if role is None:
+            missing.append(f"{key} -> {role_id} (role not in guild)")
+            continue
+        resolved.append(PanelRole(role=role,
+                                  emoji=parse_emoji_key(key),
+                                  label=short_label(role.name)))
+    return resolved, missing
+
+
+# ---------------------------------------------------------------------------
+# Views
+#
+# Two different things live here, and mixing them up is the trap:
+#
+#   * What gets RENDERED. The channel card is a tiny LayoutView; the per-user
+#     panel is a grid LayoutView sent ephemerally.
+#   * What gets REGISTERED. discord.py resolves a component click by looking up
+#     (component_type, custom_id) in the view store, and only views added with
+#     client.add_view() are in there. Ephemeral messages are never registered,
+#     so the grid a member clicks lives in a *dispatch table* view that is never
+#     sent to Discord. That is RolePanelRouter below.
+# ---------------------------------------------------------------------------
+class ShowMineButton(ui.Button):
+    """Opens the clicker's own panel with their roles highlighted."""
+
+    def __init__(self):
+        super().__init__(style=discord.ButtonStyle.primary,
+                         label="Add/Remove",
+                         emoji="\U0001F3AE",
+                         custom_id=SHOW_MINE_ID)
+
+    async def callback(self, interaction: discord.Interaction):
+        await show_personal_panel_for(interaction)
+
+
+class ToggleButton(ui.Button):
+    """One game role. The role rides on the button; state is read live."""
+
+    def __init__(self, panel_role, prefix=CUSTOM_ID_PREFIX, owned=False):
+        super().__init__(
+            style=discord.ButtonStyle.success if owned else discord.ButtonStyle.secondary,
+            label=panel_role.label,
+            emoji=panel_role.emoji,
+            custom_id=f"{prefix}{panel_role.role.id}",
+        )
+        self.panel_role = panel_role
+
+    async def callback(self, interaction: discord.Interaction):
+        await handle_toggle(interaction, self.panel_role)
+
+
+class RolePanelRouter(ui.View):
+    """Dispatch table only. Never rendered; registered once with the client.
+
+    Holds every custom_id this feature can produce, so clicks on ephemeral
+    panels (which Discord never registers) still resolve here.
+    """
+
+    def __init__(self, roles=()):
+        super().__init__(timeout=None)
+        self.roles = list(roles)
+        self._build()
+
+    def rebuild(self, roles=None):
+        if roles is not None:
+            self.roles = list(roles)
+        self._build()
+
+    def _build(self):
+        self.clear_items()
+        self.add_item(ShowMineButton())
+        # The router is not laid out, so the 5-per-action-row rule does not
+        # apply; it just needs one item per custom_id.
+        for panel_role in self.roles[:MAX_BUTTONS]:
+            self.add_item(ToggleButton(panel_role))
+
+
+def build_shared_card(role_count=0):
+    """The permanent channel message: a heading and one button."""
+    view = ui.LayoutView(timeout=None)
+    container = ui.Container(accent_colour=ACCENT)
+    container.add_item(ui.TextDisplay("# Add or Remove Game Roles"))
+    container.add_item(ui.TextDisplay(
+        "Pick the games you play and drop the ones you don't.\n"
+        "-# Opens a private panel, only you can see it."
+    ))
+    container.add_item(ui.Separator())
+
+    row = ui.ActionRow()
+    row.add_item(ShowMineButton())
+    container.add_item(row)
+
+    if role_count:
+        container.add_item(ui.TextDisplay(f"-# {role_count} roles available"))
+    view.add_item(container)
+    return view
+
+
+class RolePanelView(ui.LayoutView):
+    """The per-user grid, sent ephemerally with the member's roles highlighted."""
+
+    def __init__(self, *, roles=(), owned_ids=frozenset(), notice=None, timeout=None):
+        super().__init__(timeout=timeout)
+        self.roles = list(roles)
+        self.owned_ids = frozenset(owned_ids)
+        self.notice = notice
+        self._build()
+
+    def rebuild(self, roles=None, owned_ids=None):
+        if roles is not None:
+            self.roles = list(roles)
+        if owned_ids is not None:
+            self.owned_ids = frozenset(owned_ids)
+        self._build()
+
+    def _build(self):
+        """Render with as many roles as the 40-component budget allows.
+
+        discord.py raises while adding children once a component limit is hit,
+        so the count has to be worked out up front, not measured afterwards.
+        """
+        self._render(self._fit(self.roles))
+
+    def _fit(self, roles):
+        """Trim roles until chrome + buttons + action rows fits the budget."""
+        chrome = 6                      # container, 2 text, 2 separators, footer
+        if self.notice:
+            chrome += 1
+        count = len(roles)
+        while count and chrome + count + math.ceil(count / MAX_PER_ROW) > MAX_COMPONENTS:
+            count -= 1
+        return list(roles)[:count]
+
+    def _component_count(self):
+        def walk(nodes):
+            return sum(1 + walk(n.get("components", [])) for n in nodes)
+        return walk(self.to_components())
+
+    def _render(self, roles):
+        self.clear_items()
+        container = ui.Container(accent_colour=ACCENT)
+        container.add_item(ui.TextDisplay("## Your Game Roles"))
+        container.add_item(ui.TextDisplay(
+            "Tap a role to add it, tap again to remove it.\n"
+            "-# Green means you have it. Only you can see this panel."
+        ))
+        container.add_item(ui.Separator())
+
+        row = ui.ActionRow()
+        container.add_item(row)
+        for panel_role in roles:
+            if len(row.children) == MAX_PER_ROW:
+                row = ui.ActionRow()
+                container.add_item(row)
+            row.add_item(ToggleButton(panel_role,
+                                      owned=panel_role.role.id in self.owned_ids))
+
+        container.add_item(ui.Separator())
+        if self.notice:
+            container.add_item(ui.TextDisplay(self.notice))
+        held = len(self.owned_ids & {p.role.id for p in roles})
+        container.add_item(ui.TextDisplay(
+            f"-# {held} of {len(roles)} gaming roles"
+        ))
+        self.add_item(container)
+
+
+def build_personal_view(roles, owned_ids, notice=None):
+    return RolePanelView(roles=roles, owned_ids=owned_ids, notice=notice,
+                         timeout=None)
+
+
+# ---------------------------------------------------------------------------
+# Toggling
+# ---------------------------------------------------------------------------
+def _is_guild_member(obj):
+    """Guild members have roles; DM users don't. Duck-typed so it stays testable."""
+    return getattr(obj, "roles", None) is not None
+
+
+async def handle_toggle(interaction: discord.Interaction, panel_role):
+    guild = interaction.guild
+    member = interaction.user
+    role = guild.get_role(panel_role.role.id) if guild else None
+
+    async def reply(text):
+        # No content alongside components: v2 messages reject content entirely,
+        # so errors go out as a plain ephemeral message with no view.
+        if interaction.response.is_done():
+            await interaction.followup.send(text, ephemeral=True)
+        else:
+            await interaction.response.send_message(text, ephemeral=True)
+
+    if guild is None or not _is_guild_member(member):
+        return await reply("Roles can only be changed inside the server.")
+    member = cast("discord.Member", member)
+    if role is None:
+        return await reply("That role no longer exists. Ask an admin to refresh the panel.")
+
+    me = guild.me
+    if not me.guild_permissions.manage_roles:
+        return await reply("I need the **Manage Roles** permission to do that.")
+    if not role.is_assignable():
+        return await reply(f"**{role.name}** is managed by an integration, so I can't hand it out.")
+    if me.top_role <= role:
+        return await reply(
+            f"I can't touch **{role.name}**: move my role above it in the role list."
+        )
+
+    had_it = role in member.roles
+    try:
+        if had_it:
+            await member.remove_roles(role, reason="ROLM role panel")
+        else:
+            await member.add_roles(role, reason="ROLM role panel")
+    except discord.Forbidden:
+        return await reply(f"Discord refused that change on **{role.name}**.")
+    except discord.HTTPException as e:
+        return await reply(f"Discord error while updating **{role.name}**: {e.text or e}")
+
+    await log(type="info",
+              message=f"Panel: {'removed' if had_it else 'added'} role {role.name} "
+                      f"({role.id}) {'from' if had_it else 'to'} {member.name}")
+
+    # Rebuild from live state, never from what the button looked like.
+    try:
+        fresh = await guild.fetch_member(member.id)
+    except discord.HTTPException:
+        fresh = member
+    notice = (f"-# \u2705 Removed **{role.name}**" if had_it
+              else f"-# \u2705 Added **{role.name}**")
+    await show_personal_panel_for(interaction, notice=notice, member=fresh)
+
+
+async def show_personal_panel_for(interaction, notice=None, member=None):
+    """Open (or redraw) the clicker's own panel with their roles highlighted.
+
+    This is the only place per-viewer state can exist: a shared message looks
+    the same to everyone, an ephemeral one is rendered for one person.
+    """
+    guild = interaction.guild
+    if guild is None:
+        return
+    member = member or interaction.user
+    if not _is_guild_member(member):
+        return
+    all_roles = getattr(interaction.client, "_rolm_panel_roles", None)
+    if not all_roles:
+        # Cache empty (click landed before the first refresh, or the panel was
+        # rebuilt by a different path): fall back to disk.
+        try:
+            mapping = game_roles(load_roles(ROLES_PATH), guild.id)
+            all_roles, _missing = resolve_roles(guild, mapping)
+        except (OSError, ValueError) as e:
+            all_roles = []
+            await log(type="warning",
+                      message=f"Panel: cannot read {ROLES_PATH} for the personal view: {e}")
+
+    if not all_roles:
+        # Nothing to draw. The role change already happened, so still answer the
+        # interaction: an unanswered one shows "interaction failed" to the user.
+        text = notice.replace("-# ", "") if notice else "Your roles were updated."
+        if interaction.response.is_done():
+            await interaction.followup.send(text, ephemeral=True)
+        else:
+            await interaction.response.send_message(text, ephemeral=True)
+        return
+
+    owned = {r.id for r in getattr(member, "roles", [])}
+    view = build_personal_view(all_roles, owned, notice=notice)
+
+    try:
+        if interaction.message is not None and interaction.message.flags.ephemeral:
+            await interaction.response.edit_message(view=view)
+        else:
+            await interaction.response.send_message(view=view, ephemeral=True)
+    except discord.HTTPException as e:
+        await log(type="error", message=f"Panel: could not open personal view: {e}")
+
+
+# ---------------------------------------------------------------------------
+# Publishing / refreshing the shared panel
+# ---------------------------------------------------------------------------
+async def refresh_panel(client, guild=None, channel=None, path=None, force=False):
+    """(Re)build the grid and push it to the stored message, or post a new one."""
+    guild = guild or client.get_guild(PANEL_GUILD_ID)
+    if guild is None:
+        await log(type="error", message="Panel: bot is not in the panel guild")
+        return None
+
+    channel = channel or guild.get_channel(PANEL_CHANNEL_ID)
+    if channel is None:
+        try:
+            channel = await client.fetch_channel(PANEL_CHANNEL_ID)
+        except discord.HTTPException as e:
+            await log(type="error", message=f"Panel: cannot reach channel {PANEL_CHANNEL_ID}: {e}")
+            return None
+
+    mapping = game_roles(load_roles(path or ROLES_PATH), guild.id)
+    roles, missing = resolve_roles(guild, mapping)
+    if missing:
+        await log(type="warning",
+                  message=f"Panel skipped {len(missing)} entr(ies): " + "; ".join(missing))
+    if not roles:
+        await log(type="error", message="Panel: no usable roles configured, not posting")
+        return None
+
+    # The router holds every custom_id and is registered once; the card is what
+    # actually renders in the channel.
+    router = getattr(client, "_rolm_panel_view", None)
+    if router is None:
+        router = RolePanelRouter(roles=roles)
+        setattr(client, "_rolm_panel_view", router)
+        client.add_view(router)        # persistent: survives restarts
+    else:
+        router.rebuild(roles=roles)
+    setattr(client, "_rolm_panel_roles", roles)
+    card = build_shared_card(len(roles))
+
+    state = load_panel_state()
+    entry = state.get(str(guild.id), {})
+    message = None
+    if entry.get("message_id"):
+        try:
+            message = await channel.fetch_message(int(entry["message_id"]))
+        except discord.NotFound:
+            message = None              # deleted by hand: repost
+        except discord.HTTPException as e:
+            await log(type="warning", message=f"Panel: cannot fetch stored message: {e}")
+
+    digest = roles_digest(mapping)
+    if (message is not None and not force
+            and entry.get("roles_hash") == digest):
+        # Nothing changed since the last sync: on_ready fires on every
+        # reconnect and a no-op edit would be a wasted API call.
+        setattr(client, "_rolm_panel_roles", roles)
+        return message
+
+    if message is not None:
+        await message.edit(view=card)
+        action = "updated"
+    else:
+        message = await channel.send(view=card)
+        action = "posted"
+
+    state[str(guild.id)] = {
+        "channel_id": channel.id,
+        "message_id": message.id,
+        "roles_hash": digest,
+        "updated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+    }
+    save_panel_state(state)
+    await log(type="info",
+              message=f"Panel {action} in #{getattr(channel, 'name', channel.id)} "
+                      f"with {len(roles)} role(s) (message {message.id})")
+    return message
+
+
+async def watch_roles(client, path=None, interval=None):
+    """Follow roles.json so dashboard edits land in Discord without a restart."""
+    path = path or ROLES_PATH
+    interval = interval or WATCH_INTERVAL
+    try:
+        last = _digest_from_disk(path)
+    except (OSError, json.JSONDecodeError):
+        last = None
+
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            digest = _digest_from_disk(path)
+        except (OSError, json.JSONDecodeError):
+            continue                    # torn read mid-write: next tick catches it
+        if digest == last:
+            continue
+        await asyncio.sleep(0.4)        # let a non-atomic writer finish
+        try:
+            digest = _digest_from_disk(path)
+        except (OSError, json.JSONDecodeError):
+            continue
+        last = digest
+        try:
+            await refresh_panel(client, path=path)
+        except Exception as e:          # never let the watcher die
+            await log(type="error", message=f"Panel refresh failed: {e}")
+
+
+async def ensure_panel(client, path=None):
+    """Startup hook: register the view, then post or update the message."""
+    try:
+        return await refresh_panel(client, path=path)
+    except Exception as e:
+        await log(type="error", message=f"Panel setup failed: {e}")
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Push endpoint: the dashboard tells the bot when roles.json changed
+# ---------------------------------------------------------------------------
+PUSH_HOST = os.getenv("PANEL_PUSH_HOST", "127.0.0.1")
+PUSH_PORT = int(os.getenv("PANEL_PUSH_PORT", "8099"))
+PUSH_TOKEN = os.getenv("PANEL_PUSH_TOKEN", "")
+
+
+async def _handle_panel_refresh(request):
+    """POST /panel/refresh - rebuild the message from roles.json right now.
+
+    The dashboard calls this immediately after writing the file, so a role
+    added in the web UI appears in Discord in well under a second instead of
+    waiting for the watcher's next tick.
+    """
+    import hmac
+
+    from aiohttp import web
+
+    if PUSH_TOKEN:
+        sent = request.headers.get("X-Rolm-Token", "")
+        if not hmac.compare_digest(sent, PUSH_TOKEN):
+            return web.json_response({"ok": False, "error": "bad token"}, status=403)
+    try:
+        message = await refresh_panel(request.app["client"])
+    except Exception as e:
+        await log(type="error", message=f"Panel push failed: {e}")
+        return web.json_response({"ok": False, "error": str(e)}, status=500)
+    if message is None:
+        return web.json_response({"ok": False, "error": "panel not available"}, status=503)
+    return web.json_response({"ok": True, "message_id": str(message.id)})
+
+
+async def _handle_health(request):
+    from aiohttp import web
+    return web.json_response({"ok": True})
+
+
+async def start_push_server(client, host=None, port=None):
+    """Listen for dashboard pushes. Localhost by default: no public surface."""
+    try:
+        from aiohttp import web
+    except ImportError:
+        await log(type="warning",
+                  message="aiohttp missing: dashboard pushes disabled, watcher only")
+        return None
+
+    host = host or PUSH_HOST
+    port = port or PUSH_PORT
+    app = web.Application()
+    app["client"] = client
+    app.router.add_post("/panel/refresh", _handle_panel_refresh)
+    app.router.add_get("/health", _handle_health)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        site = web.TCPSite(runner, host, port)
+        await site.start()
+    except OSError as e:
+        await log(type="error",
+                  message=f"Panel push server could not bind {host}:{port}: {e}")
+        return None
+    await log(type="info", message=f"Panel push server listening on {host}:{port}")
+    return runner
+
+
+async def send_personal_panel(interaction: discord.Interaction, path=None):
+    """`/roles`: the caller's own panel with live state."""
+    guild = interaction.guild
+    if guild is None or not _is_guild_member(interaction.user):
+        await interaction.response.send_message(
+            "Run this inside the server.", ephemeral=True)
+        return
+    # Read roles.json fresh: the dashboard may have added a role seconds ago.
+    mapping = game_roles(load_roles(path or ROLES_PATH), guild.id)
+    roles, _missing = resolve_roles(guild, mapping)
+    if not roles:
+        await interaction.response.send_message(
+            "No gaming roles are configured yet.", ephemeral=True)
+        return
+    setattr(interaction.client, "_rolm_panel_roles", roles)
+    await show_personal_panel_for(interaction)

@@ -73,6 +73,33 @@ See `.env.example` for all available variables. Key dashboard variables:
 - `AUTHENTIK_REDIRECT_URI`
 - `AUTHENTIK_USER_INFO_ENDPOINT`
 
+## Role Panel
+
+Gaming roles are handed out by a Components v2 card instead of emoji reactions
+(Discord caps a message at 20 unique reactions, and `roles.json` already maps 22).
+
+- A single card is posted in `PANEL_CHANNEL_ID` (`796511958189735966`) with an
+  **Add/Remove** button.
+- Pressing it opens an ephemeral panel listing every game role, highlighted green
+  where the member already has it. Tapping a role toggles it in place.
+- The card is posted once; its message id is stored in `panel.json` and reused on
+  every restart. Delete the message and the bot reposts automatically.
+
+The panel follows `roles.json`. Editing roles in the dashboard pushes an update to
+the bot immediately (`POST /panel/refresh` on `127.0.0.1:8099`), and a file watcher
+covers manual edits. Pronouns stay on the old reaction message.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PANEL_CHANNEL_ID` | `796511958189735966` | channel the card lives in |
+| `PANEL_STATE_PATH` | `panel.json` | stores the card's message id |
+| `PANEL_PUSH_HOST` / `PANEL_PUSH_PORT` | `127.0.0.1` / `8099` | where the dashboard pushes |
+| `PANEL_PUSH_TOKEN` | empty | shared secret for that endpoint |
+| `PANEL_PUSH_URL` | `http://127.0.0.1:8099/panel/refresh` | dashboard side of the push |
+
+Commands: `/roles` opens your own panel anywhere, `/post_roles` (Manage Roles)
+forces a repost/refresh of the card.
+
 ## Authentik Integration
 The dashboard supports optional OAuth2 / OIDC authentication via Authentik. When enabled, unauthenticated users are redirected to Authentik to log in before accessing the dashboard.
 

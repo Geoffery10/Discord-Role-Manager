@@ -133,9 +133,14 @@ dmypy.json
 .pyre/
 users.json
 last_update.json
+*.tmp
 last_update.json
 last_update.json
 discord.db
+discord.db-shm
+# Panel message pointer: per-deployment runtime state, like discord.db
+panel.json
+panel.json.tmp
 last_update.json
 discord.db.BAK
 .pdm-python

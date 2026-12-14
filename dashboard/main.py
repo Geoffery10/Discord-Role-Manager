@@ -52,6 +52,32 @@ DB_PATH = PROJECT_ROOT / "discord.db"
 ROLES_PATH = PROJECT_ROOT / "roles.json"
 BIRTHDAY_PATH = PROJECT_ROOT / "birthday.json"
 LOG_PATH = PROJECT_ROOT / "rolm.log"
+PANEL_STATE_PATH = PROJECT_ROOT / "panel.json"
+
+# The bot listens on localhost for "roles.json changed, rebuild the panel".
+PANEL_PUSH_URL = os.getenv("PANEL_PUSH_URL", "http://127.0.0.1:8099/panel/refresh")
+PANEL_PUSH_TOKEN = os.getenv("PANEL_PUSH_TOKEN", "")
+
+
+async def notify_panel_refresh() -> bool:
+    """Ask the bot to rebuild its role panel right now.
+
+    Best effort by design: if the bot is down, its roles.json watcher picks the
+    change up on the next tick, so a failed push is a delayed update, not a
+    lost one.
+    """
+    if os.getenv("PANEL_PUSH_DISABLED", "").lower() == "true":
+        return False
+    headers = {"X-Rolm-Token": PANEL_PUSH_TOKEN} if PANEL_PUSH_TOKEN else {}
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            resp = await client.post(PANEL_PUSH_URL, headers=headers)
+        if resp.status_code == 200:
+            return True
+        sys.stderr.write(f"[panel] push rejected: {resp.status_code} {resp.text[:200]}\n")
+    except Exception as e:
+        sys.stderr.write(f"[panel] push failed ({type(e).__name__}): {e}\n")
+    return False
 
 # ------------------------------------------------------------------
 # Schema migration (idempotent)
@@ -152,8 +178,15 @@ def read_json(path: Path):
         return json.load(f)
 
 def write_json(path: Path, data):
-    with open(path, "w", encoding="utf-8") as f:
+    """Write JSON atomically.
+
+    roles.json is read by the bot (panel watcher) and by this dashboard at the
+    same time; a plain open("w") exposes a half-written file to that reader.
+    """
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=4)
+    os.replace(tmp, path)
 
 # ------------------------------------------------------------------
 # Auth
@@ -631,7 +664,9 @@ async def update_roles(request: Request, data: RoleMap):
     for gid, mapping in data.roles.items():
         raw[gid] = mapping
     write_json(ROLES_PATH, raw)
-    return {"ok": True}
+    # Tell the bot immediately; its watcher is only the fallback.
+    pushed = await notify_panel_refresh()
+    return {"ok": True, "panel_pushed": pushed}
 
 # ------------------------------------------------------------------
 # API: Guilds

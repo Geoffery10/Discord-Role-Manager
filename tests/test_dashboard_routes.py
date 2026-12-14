@@ -477,10 +477,47 @@ def test_api_roles_post_writes_to_disk(dashboard_env):
     payload = {"roles": {"100": {":a:": "111", ":b:": "222"}}}
     r = dashboard_env.client.post("/api/roles", json=payload)
     assert r.status_code == 200
-    assert r.json() == {"ok": True}
+    body = r.json()
+    assert body["ok"] is True
+    # panel_pushed reports whether the bot picked it up immediately; it is
+    # False in tests because no bot is listening on the push port.
+    assert "panel_pushed" in body
 
     on_disk = json.loads(dashboard_env.roles_path.read_text())
     assert on_disk == {"100": {":a:": "111", ":b:": "222"}}
+
+
+def test_api_roles_post_reports_panel_push_result(dashboard_env, monkeypatch):
+    """A successful push must be reported so the UI can say 'live'."""
+    import dashboard.main as dm
+
+    async def fake_push():
+        return True
+
+    monkeypatch.setattr(dm, "notify_panel_refresh", fake_push)
+    r = dashboard_env.client.post("/api/roles", json={"roles": {"100": {":a:": "1"}}})
+    assert r.status_code == 200
+    assert r.json()["panel_pushed"] is True
+
+
+def test_notify_panel_refresh_swallows_connection_errors(monkeypatch):
+    """A dead bot must not break saving roles from the dashboard."""
+    import asyncio
+
+    import dashboard.main as dm
+
+    monkeypatch.delenv("PANEL_PUSH_DISABLED", raising=False)
+    monkeypatch.setattr(dm, "PANEL_PUSH_URL", "http://127.0.0.1:1/panel/refresh")
+    assert asyncio.run(dm.notify_panel_refresh()) is False
+
+
+def test_notify_panel_refresh_respects_disable_flag(monkeypatch):
+    import asyncio
+
+    import dashboard.main as dm
+
+    monkeypatch.setenv("PANEL_PUSH_DISABLED", "true")
+    assert asyncio.run(dm.notify_panel_refresh()) is False
 
 
 def test_api_roles_post_merges_into_existing_data(dashboard_env):
