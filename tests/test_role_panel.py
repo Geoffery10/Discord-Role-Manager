@@ -902,3 +902,60 @@ async def test_toggle_from_page_one_still_redraws_page_one():
                                   page=0)
 
     assert interaction.response.edited[0][1]["view"].page == 0
+
+
+@pytest.mark.asyncio
+async def test_refresh_re_registers_the_card_every_time(tmp_path, monkeypatch):
+    """A rebuilt card must be registered again or every click is discarded.
+
+    View.rebuild() calls clear_items(), which sets item.view = None on the items
+    discord.py stored at registration. The store then logs "unknown view" and
+    drops the click, and the member sees "The application didn't respond in
+    time". add_view() diffs its snapshot, so calling it again repairs the store.
+    """
+    monkeypatch.setattr(role_panel, "PANEL_STATE_PATH", str(tmp_path / "panel.json"))
+    role = FakeRole("Terraria", 111)
+    guild = FakeGuild(roles=[role])
+    guild.channel = FakeChannel()
+    client = make_client(guild)
+    registered = []
+    client.add_view = registered.append
+    path = write_roles(tmp_path, {":terraria:222": 111})
+
+    await role_panel.refresh_panel(client, path=str(path))
+    message = guild.channel.sent[0]
+    guild.channel._messages[message.id] = message
+    write_roles(tmp_path, {":terraria:222": 111, ":halo:333": 222})
+    await role_panel.refresh_panel(client, path=str(path))
+
+    assert len(registered) == 2, "the card must be registered on every refresh"
+    assert registered[0] is registered[1], "the persistent view instance is reused"
+    for item in registered[-1].walk_children():
+        assert item.view is registered[-1], "a registered item must know its view"
+
+
+@pytest.mark.asyncio
+async def test_refresh_picks_up_application_emoji_added_after_startup(tmp_path, monkeypatch):
+    """Emoji can appear in the developer portal while the bot is running."""
+    calls = []
+
+    async def fake_loader(client):
+        calls.append(client)
+        role_panel._APP_EMOJI_IDS = {444}        # the newly added one
+        return role_panel._APP_EMOJI_IDS
+
+    monkeypatch.setattr(role_panel, "load_application_emoji", fake_loader)
+    monkeypatch.setattr(role_panel, "PANEL_STATE_PATH", str(tmp_path / "panel.json"))
+    role = FakeRole("Terraria", 111)
+    guild = FakeGuild(roles=[role], emojis={444: object()})
+    guild.channel = FakeChannel()
+    client = make_client(guild)
+    path = write_roles(tmp_path, {":rolm_terraria:444": 111})
+
+    try:
+        await role_panel.refresh_panel(client, path=str(path))
+        assert calls, "the emoji cache must be refreshed during a sync"
+        card = role_panel.build_shared_card(1)
+        assert card is not None
+    finally:
+        role_panel._APP_EMOJI_IDS = set()

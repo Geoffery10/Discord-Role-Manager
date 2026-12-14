@@ -551,6 +551,9 @@ async def refresh_panel(client, guild=None, channel=None, path=None, force=False
             await log(type="error", message=f"Panel: cannot reach channel {PANEL_CHANNEL_ID}: {e}")
             return None
 
+    # Application emoji can be added in the developer portal at any time, so
+    # the cache is refreshed on every sync rather than only at startup.
+    await load_application_emoji(client)
     mapping = game_roles(load_roles(path or ROLES_PATH), guild.id)
     roles, missing = resolve_roles(guild, mapping, _emoji_lookup(client, guild))
     if missing:
@@ -567,9 +570,14 @@ async def refresh_panel(client, guild=None, channel=None, path=None, force=False
     if card is None:
         card = RolePanelCardView(len(roles))
         setattr(client, "_rolm_card_view", card)
-        client.add_view(card)
     else:
         card.rebuild(len(roles))
+    # Register every time, not just the first. rebuild() calls clear_items(),
+    # which sets item.view = None on the very items discord.py stored at
+    # registration time; the store then discards every click as an "unknown
+    # view" and the member sees "The application didn't respond in time".
+    # add_view() diffs its snapshot and re-points the keys at the new items.
+    client.add_view(card)
 
     state = load_panel_state()
     entry = state.get(str(guild.id), {})
