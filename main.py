@@ -1,13 +1,21 @@
 import re
+import asyncio
+import os
 import discord
 from discord import app_commands
 from dotenv import load_dotenv
-import os
+
+# Load .env BEFORE importing project modules: role_panel resolves PANEL_* from
+# the environment at import time, so a later load_dotenv() would be too late and
+# those settings would silently fall back to defaults.
+load_dotenv()
+
 import json
 from birthday import *
 from update import update_database, check_if_update_needed
 from iDiscord import *
 from utils.logger import log
+import role_panel
 
 intents = discord.Intents(messages=True, guilds=True, members=True, reactions=True, presences=True)
 intents.reactions = True
@@ -23,37 +31,9 @@ guilds = [254779349352448001, 779429002657792020,
 # ------------------------------------------------------------------
 # Helpers
 # ------------------------------------------------------------------
-def load_roles(path="roles.json"):
-    with open(path, "r") as f:
-        data = json.load(f)
-    # Support old flat format {emoji: role_id} and new guild-scoped {guild_id: {emoji: role_id}}
-    if data and not any(isinstance(v, dict) for v in data.values()):
-        return {"254779349352448001": data}
-    return data
-
-def flatten_roles(roles_dict):
-    flat = {}
-    for guild_id, mapping in roles_dict.items():
-        for emoji, role_id in mapping.items():
-            flat[emoji] = int(role_id) if isinstance(role_id, str) else role_id
-    return flat
-
-
-def load_roles(path="roles.json"):
-    with open(path, "r") as f:
-        data = json.load(f)
-    # Support old flat format {emoji: role_id} and new guild-scoped {guild_id: {emoji: role_id}}
-    if data and not any(isinstance(v, dict) for v in data.values()):
-        return {"254779349352448001": data}
-    return data
-
-
-def flatten_roles(roles_dict):
-    flat = {}
-    for guild_id, mapping in roles_dict.items():
-        for emoji, role_id in mapping.items():
-            flat[emoji] = int(role_id) if isinstance(role_id, str) else role_id
-    return flat
+# load_roles/flatten_roles live in roles_store.py so the panel, the dashboard
+# and the reaction handlers all read roles.json the same way.
+from roles_store import load_roles, flatten_roles
 
 
 class MyClient(discord.Client):
@@ -76,6 +56,15 @@ class MyClient(discord.Client):
         for sync_guild in guilds:
             await tree.sync(guild=client.get_guild(sync_guild))
         await log(type="info", message="Synced trees")
+
+        # Role panel: post it once, then keep it in sync with roles.json.
+        # on_ready fires again on every reconnect, so guard the background work.
+        await role_panel.ensure_panel(client)
+        if not getattr(self, "_panel_watcher", None) or self._panel_watcher.done():
+            self._panel_watcher = asyncio.create_task(role_panel.watch_roles(client))
+        if not getattr(self, "_panel_push", None) or self._panel_push.done():
+            self._panel_push = asyncio.create_task(role_panel.start_push_server(client))
+
         # Get the message object
         channel = guild.get_channel(796511958189735966)
         pronouns_message = await channel.fetch_message(YOUR_MESSAGE_ID[0])
@@ -237,7 +226,24 @@ async def update_db(interaction: discord.Interaction):
 
     
 
-# Get the TOKEN variable from the environment
-load_dotenv()
+@tree.command(guilds=[discord.Object(id=254779349352448001), discord.Object(id=786690956514426910), discord.Object(id=779429002657792020), discord.Object(id=855809352420950016), discord.Object(id=1413215067398475941)], description="Show your gaming roles and change them")
+async def roles(interaction: discord.Interaction):
+    await role_panel.send_personal_panel(interaction)
+
+
+@tree.command(guilds=[discord.Object(id=254779349352448001)], description="Repost or refresh the gaming role panel")
+@app_commands.default_permissions(manage_roles=True)
+async def post_roles(interaction: discord.Interaction):
+    await interaction.response.defer(thinking=True, ephemeral=True)
+    message = await role_panel.refresh_panel(client, force=True)
+    if message is None:
+        await interaction.followup.send("Could not update the panel. Check rolm.log.", ephemeral=True)
+        return
+    await interaction.followup.send(
+        f"Panel is live in <#{role_panel.PANEL_CHANNEL_ID}> "
+        f"(message {message.id}).", ephemeral=True)
+
+
+# Get the TOKEN variable from the environment (load_dotenv ran at the top)
 TOKEN = os.getenv("TOKEN")
 client.run(TOKEN)
